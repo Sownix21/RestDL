@@ -83,26 +83,35 @@ class PhoneLoginLifecycleTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_phone_code_creates_encrypted_stored_session(self):
         await self.manager.begin_phone(
-            1001, 12345, "0123456789abcdef", "+989123456789"
+            77, 12345, "0123456789abcdef", "+989123456789"
         )
-        account = await self.manager.submit_phone_code(1001, "12345")
+        account = await self.manager.submit_phone_code(77, "12345")
 
         self.assertEqual(account.telegram_user_id, 77)
-        self.assertEqual(self.database.saved[0], 1001)
+        self.assertEqual(self.database.saved[0], 77)
         encrypted = self.database.saved[1]["session_encrypted"]
         self.assertNotIn("exported-session", encrypted)
         self.assertEqual(self.box.decrypt(encrypted), "exported-session")
 
     async def test_two_factor_continues_same_pending_client(self):
         await self.manager.begin_phone(
-            1002, 12345, "0123456789abcdef", "+989123456789"
+            77, 12345, "0123456789abcdef", "+989123456789"
         )
         with self.assertRaises(SessionPasswordNeeded):
-            await self.manager.submit_phone_code(1002, "22222")
+            await self.manager.submit_phone_code(77, "22222")
 
-        account = await self.manager.submit_password(1002, "correct horse")
+        account = await self.manager.submit_password(77, "correct horse")
         self.assertEqual(account.username, "tester")
-        self.assertNotIn(1002, self.manager._pending_phone)
+        self.assertNotIn(77, self.manager._pending_phone)
+
+    async def test_mismatched_account_is_never_stored_or_kept_connected(self):
+        await self.manager.begin_phone(1001, 12345, "0123456789abcdef", "+15550123456")
+        client = self.manager._pending_phone[1001].client
+        with self.assertRaises(session_manager.WrongAccount):
+            await self.manager.submit_phone_code(1001, "12345")
+        self.assertFalse(client.is_connected)
+        self.assertIsNone(self.database.saved)
+        self.assertNotIn(1001, self.manager.active_user_ids())
 
     def test_authorization_attempts_are_rate_limited(self):
         with patch.object(session_manager.Config, "AUTH_ATTEMPTS_PER_HOUR", 2):
@@ -110,6 +119,13 @@ class PhoneLoginLifecycleTests(unittest.IsolatedAsyncioTestCase):
             self.manager._register_auth_attempt(1003)
             with self.assertRaises(RuntimeError):
                 self.manager._register_auth_attempt(1003)
+
+    async def test_mismatched_saved_identity_is_not_opened_after_restart(self):
+        stored = SimpleNamespace(telegram_user_id="77", status="active")
+        with patch.object(self.database, "get_telegram_credential", return_value=stored), \
+             patch.object(session_manager, "Client", side_effect=AssertionError("must not open")) as construct:
+            self.assertIsNone(await self.manager.get(1001))
+            construct.assert_not_called()
 
     def test_touch_refreshes_active_account(self):
         account = session_manager.ConnectedAccount(

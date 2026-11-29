@@ -4,6 +4,7 @@ import time
 from collections import defaultdict, deque
 from dataclasses import dataclass
 from typing import Dict, Optional
+from weakref import WeakValueDictionary
 
 from pyrogram import Client
 from pyrogram.types import LoginToken, User
@@ -36,6 +37,15 @@ class PendingPhoneLogin:
     created_at: float = 0.0
 
 
+class WrongAccount(ValueError):
+    """The authorized account does not own this private bot chat."""
+
+
+def require_owner(user_id, identity):
+    if getattr(identity, "id", None) != user_id or getattr(identity, "is_bot", False):
+        raise WrongAccount("Use the same personal Telegram account that opened this bot chat.")
+
+
 class UserSessionManager:
     def __init__(self, database: Database, box: SecretBox = secret_box):
         self.db = database
@@ -44,7 +54,7 @@ class UserSessionManager:
         self._pending_qr = {}
         self._pending_phone: Dict[int, PendingPhoneLogin] = {}
         self._external_accounts = set()
-        self._locks: Dict[int, asyncio.Lock] = {}
+        self._locks = WeakValueDictionary()
         self._qr_created_at = {}
         self._auth_attempts = defaultdict(deque)
         self.is_busy = lambda user_id: False
@@ -125,6 +135,7 @@ class UserSessionManager:
             try:
                 await client.start()
                 me = await client.get_me()
+                require_owner(user_id, me)
                 account = ConnectedAccount(
                     client=client,
                     telegram_user_id=me.id,
@@ -184,6 +195,7 @@ class UserSessionManager:
                 return result
             if not isinstance(result, User):
                 raise RuntimeError("Unexpected QR authorization result")
+            await self._check_pending_owner(user_id, result)
             await client.initialize()
             account = ConnectedAccount(
                 client, result.id, result.username,
@@ -211,6 +223,7 @@ class UserSessionManager:
                 raise RuntimeError("QR login expired; start again")
             client, api_id, api_hash = pending
             result = await client.check_password(password)
+            await self._check_pending_owner(user_id, result)
             await client.initialize()
             account = ConnectedAccount(
                 client, result.id, result.username,
@@ -288,6 +301,7 @@ class UserSessionManager:
 
     async def _finalize_pending_phone(self, user_id: int, pending: PendingPhoneLogin,
                                       telegram_user: User) -> ConnectedAccount:
+        await self._check_pending_owner(user_id, telegram_user)
         await pending.client.initialize()
         account = ConnectedAccount(
             pending.client, telegram_user.id, telegram_user.username,
@@ -308,6 +322,13 @@ class UserSessionManager:
         self._accounts[user_id] = account
         return account
 
+    async def _check_pending_owner(self, user_id, identity):
+        try:
+            require_owner(user_id, identity)
+        except WrongAccount:
+            await self._close_pending_unlocked(user_id)
+            raise
+
     async def _close_pending_unlocked(self, user_id: int):
         qr = self._pending_qr.pop(user_id, None)
         self._qr_created_at.pop(user_id, None)
@@ -323,12 +344,14 @@ class UserSessionManager:
         if user_id in self._accounts:
             self._accounts[user_id].last_used = time.monotonic()
             return self._accounts[user_id]
-        credential = self.db.get_telegram_credential(user_id)
-        if not credential or credential.status != "active":
-            return None
         async with self._lock(user_id):
             if user_id in self._accounts:
                 return self._accounts[user_id]
+            credential = self.db.get_telegram_credential(user_id)
+            if not credential or credential.status != "active":
+                return None
+            if credential.telegram_user_id and str(credential.telegram_user_id) != str(user_id):
+                return None  # Do not even start a known cross-account session.
             try:
                 api_id = int(self.box.decrypt(credential.api_id_encrypted))
                 api_hash = self.box.decrypt(credential.api_hash_encrypted)
@@ -340,6 +363,7 @@ class UserSessionManager:
                 )
                 await client.start()
                 me = await client.get_me()
+                require_owner(user_id, me)
                 account = ConnectedAccount(
                     client, me.id, me.username,
                     " ".join(part for part in [me.first_name, me.last_name] if part),
@@ -359,7 +383,7 @@ class UserSessionManager:
                     "AuthKeyUnregistered", "AuthKeyInvalid", "SessionRevoked",
                     "UserDeactivated", "UserDeactivatedBan",
                 }
-                if exc.__class__.__name__ in permanent_errors:
+                if isinstance(exc, WrongAccount) or exc.__class__.__name__ in permanent_errors:
                     self.db.save_telegram_credential(
                         user_id,
                         api_id_encrypted=credential.api_id_encrypted,

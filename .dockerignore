@@ -1,5 +1,7 @@
 .git
 .env
+**/config*.env
+**/backup-*/
 .env.*
 !.env.example
 **/__pycache__

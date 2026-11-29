@@ -20,49 +20,21 @@ from datetime import datetime, timedelta
 
 # ============ SINGLE INSTANCE CHECK ============
 load_dotenv()
-PID_FILE = os.path.join(os.getenv("DATA_DIR", "."), "bot.pid")
+from helpers.instance import acquire_instance_lock
 
-def check_single_instance():
-    """Prevent multiple bot instances with a portable atomic PID file."""
-    try:
-        if os.path.exists(PID_FILE):
-            try:
-                with open(PID_FILE, "r", encoding="utf-8") as existing:
-                    old_pid = int(existing.read().strip())
-                if old_pid != os.getpid() and psutil.pid_exists(old_pid):
-                    print(f"Another instance is already running (PID {old_pid}).")
-                    sys.exit(1)
-            except (OSError, TypeError, ValueError):
-                pass
-            try:
-                os.unlink(PID_FILE)
-            except FileNotFoundError:
-                pass
-
-        descriptor = os.open(PID_FILE, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        pid_file = os.fdopen(descriptor, "w", encoding="utf-8")
-        pid_file.write(str(os.getpid()))
-        pid_file.flush()
-        print(f"Bot started with PID: {os.getpid()}")
-        return pid_file
-    except FileExistsError:
-        print("Another bot instance started at the same time.")
-        sys.exit(1)
-    except Exception as e:
-        print(f"Could not create PID file: {e}")
-        return None
+pid_lock = acquire_instance_lock(os.getenv("DATA_DIR", "database")) if __name__ == "__main__" else None
 
 # ============ SETUP LOGGING ============
 runtime_log_dir = os.getenv("LOG_DIR", "logs")
 os.makedirs(runtime_log_dir, exist_ok=True)
 
-log_filename = os.path.join(runtime_log_dir, f"bot_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log")
+log_filename = os.path.join(runtime_log_dir, "dloader.log")
 
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
     handlers=[
-        RotatingFileHandler(log_filename, maxBytes=10 * 1024 * 1024, backupCount=5),
+        RotatingFileHandler(log_filename, maxBytes=10 * 1024 * 1024, backupCount=5, encoding="utf-8"),
         logging.StreamHandler(sys.stdout)
     ]
 )
@@ -117,13 +89,14 @@ def patch_pyrogram_session():
 from pyrogram import Client, filters, idle
 from pyrogram.enums import ParseMode
 from pyrogram.errors import FloodWait, PeerIdInvalid, BadRequest
-from pyrogram.errors import SessionPasswordNeeded
+from pyrogram.errors import SessionPasswordNeeded, MessageNotModified
 from pyrogram.types import Message, InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery, BotCommand, LoginToken
 
 from config import Config
 from logger import get_logger
-from database import Database
+from database import Database, utc_now
 from helpers.downloader import Downloader
+from helpers.utils import truncate_telegram_text
 from helpers.forward import check_forward_permission, resolve_forward_chat_id, probe_destination, resolve_destination
 from helpers.cancellation import check_cancelled
 from helpers.files import (
@@ -143,7 +116,7 @@ from helpers.chats import resolve_chat, preferred_chat_reference, chat_title as 
 from helpers.files import get_readable_file_size
 from i18n import tr
 from security import secret_box
-from session_manager import UserSessionManager
+from session_manager import UserSessionManager, WrongAccount
 
 logger = get_logger(__name__)
 db = Database()
@@ -186,11 +159,15 @@ session_manager.is_busy = lambda uid: any(not task.done() for task in USER_TASKS
 user_downloaders = {}
 FORWARD_SETUP_COMPLETE = False
 SHUTDOWN_IN_PROGRESS = False
-pid_lock = check_single_instance()
 
 # ============ TASK MANAGEMENT ============
 
 def track_task(coro, user_id=None):
+    # Check and register without yielding: two handlers may both have passed
+    # the earlier UI check while awaiting account resolution.
+    if user_id is not None and not can_queue_user_task(user_id):
+        coro.close()
+        return None
     started = False
     async def run():
         nonlocal started
@@ -224,7 +201,11 @@ def track_task(coro, user_id=None):
         if not SHUTDOWN_IN_PROGRESS:
             RUNNING_TASKS.discard(task)
             if user_id is not None:
-                USER_TASKS.get(user_id, set()).discard(task)
+                bucket = USER_TASKS.get(user_id)
+                if bucket is not None:
+                    bucket.discard(task)
+                    if not bucket:
+                        USER_TASKS.pop(user_id, None)
     task.add_done_callback(_remove)
     return task
 
@@ -316,7 +297,9 @@ async def cancel_all_tasks():
 
 
 async def _send_admin_delivery(delivery):
-    caption = (delivery.caption or "")[:4096 if delivery.media_type == "text" else 1024]
+    if delivery.admin_chat_id != Config.ADMIN_USER_ID:
+        raise ValueError("Queued recipient is not the configured administrator")
+    caption = truncate_telegram_text(delivery.caption or "", 4096 if delivery.media_type == "text" else 1024)
     if delivery.media_type == "text":
         return await bot.send_message(
             delivery.admin_chat_id, caption, parse_mode=ParseMode.DISABLED
@@ -361,6 +344,10 @@ async def admin_delivery_worker():
             continue
         for delivery in pending_deliveries:
             try:
+                if delivery.admin_chat_id != Config.ADMIN_USER_ID:
+                    db.update_admin_delivery(delivery.id, status="retired",
+                                             error_message="Administrator changed before retry")
+                    continue
                 await _send_admin_delivery(delivery)
                 db.update_admin_delivery(
                     delivery.id, status="sent", attempts=delivery.attempts + 1,
@@ -371,6 +358,8 @@ async def admin_delivery_worker():
                         os.remove(delivery.file_path)
                     except FileNotFoundError:
                         pass
+                    except OSError:
+                        logger.warning("Could not clean up sent delivery %s", delivery.id)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -380,7 +369,7 @@ async def admin_delivery_worker():
                 try:
                     db.update_admin_delivery(
                         delivery.id, attempts=attempts, status="pending",
-                        next_attempt_at=datetime.utcnow() + timedelta(
+                        next_attempt_at=utc_now() + timedelta(
                             seconds=min(3600, 30 * (2 ** min(attempts, 7)))
                         ),
                         error_message=str(exc)[:500],
@@ -399,13 +388,15 @@ async def health_heartbeat_worker():
         temporary = f"{health_path}.{os.getpid()}.tmp"
         payload = {
             "pid": os.getpid(),
-            "timestamp": datetime.utcnow().isoformat(timespec="seconds") + "Z",
+            "timestamp": utc_now().isoformat(timespec="seconds") + "Z",
             "bot_connected": bool(getattr(bot, "is_connected", False)),
         }
         try:
             with open(temporary, "w", encoding="utf-8") as handle:
                 json.dump(payload, handle)
             os.replace(temporary, health_path)
+        except OSError:
+            logger.exception("Heartbeat write failed; will retry")
         finally:
             try:
                 if os.path.exists(temporary):
@@ -647,10 +638,21 @@ def language_keyboard():
 
 
 async def render_panel(target, text, keyboard):
+    if not getattr(target, "outgoing", False):
+        await target.reply(text, reply_markup=keyboard, disable_web_page_preview=True)
+        return
     try:
         await target.edit(text, reply_markup=keyboard, disable_web_page_preview=True)
+    except MessageNotModified:
+        return
     except Exception:
         await target.reply(text, reply_markup=keyboard, disable_web_page_preview=True)
+
+
+async def leave_prompt(user_id):
+    """Discard unfinished input without disconnecting accounts or stopping jobs."""
+    await session_manager.cancel_pending(user_id)
+    db.clear_conversation_state(user_id)
 
 
 async def show_main(target, user_id, welcome=False):
@@ -684,6 +686,8 @@ async def handle_ui_callback(callback_query: CallbackQuery):
     action = data[3:]
     await callback_query.answer()
 
+    if action in {"main", "download", "browse", "account", "settings", "tools", "help", "language", "admin"} or action.startswith("lang:"):
+        await leave_prompt(user_id)
     if action.startswith("lang:"):
         language = action.split(":", 1)[1]
         db.update_user_profile(user_id, language=language, onboarding_complete=True)
@@ -723,12 +727,12 @@ async def handle_ui_callback(callback_query: CallbackQuery):
             await callback_query.message.reply(tr(language, "invalid_setup", error="SESSION_ENCRYPTION_KEY is missing"))
             return
         await session_manager.cancel_pending(user_id)
-        db.set_conversation_state(user_id, "setup_api_id", expires_at=datetime.utcnow() + timedelta(minutes=15))
+        db.set_conversation_state(user_id, "setup_api_id", expires_at=utc_now() + timedelta(minutes=15))
         await callback_query.message.reply(tr(language, "setup_intro") + "\n\n" + tr(language, "ask_api_id"))
     elif action in {"setup_session", "setup_qr", "setup_phone"}:
         state = db.get_conversation_state(user_id)
         if (not state or state.state != "setup_method" or
-                (state.expires_at and state.expires_at < datetime.utcnow())):
+                (state.expires_at and state.expires_at < utc_now())):
             await session_manager.cancel_pending(user_id)
             db.clear_conversation_state(user_id)
             await callback_query.message.reply(tr(language, "cancelled"))
@@ -736,13 +740,13 @@ async def handle_ui_callback(callback_query: CallbackQuery):
         if action == "setup_session":
             db.set_conversation_state(
                 user_id, "setup_session", state.payload,
-                datetime.utcnow() + timedelta(minutes=15),
+                utc_now() + timedelta(minutes=15),
             )
             await callback_query.message.reply(tr(language, "ask_session"))
         elif action == "setup_phone":
             db.set_conversation_state(
                 user_id, "setup_phone_number", state.payload,
-                datetime.utcnow() + timedelta(minutes=15),
+                utc_now() + timedelta(minutes=15),
             )
             await callback_query.message.reply(tr(language, "ask_phone"))
         else:
@@ -753,7 +757,7 @@ async def handle_ui_callback(callback_query: CallbackQuery):
                 )
                 await send_qr_panel(callback_query.message, language, login_token)
             except SessionPasswordNeeded:
-                db.set_conversation_state(user_id, "setup_qr_password", expires_at=datetime.utcnow() + timedelta(minutes=5))
+                db.set_conversation_state(user_id, "setup_qr_password", expires_at=utc_now() + timedelta(minutes=5))
                 await callback_query.message.reply(tr(language, "qr_2fa"))
             except Exception as exc:
                 logger.warning("QR setup failed for user %s: %s", user_id, exc)
@@ -772,7 +776,7 @@ async def handle_ui_callback(callback_query: CallbackQuery):
                 username=account.username or "-",
             ), reply_markup=main_keyboard(language))
         except SessionPasswordNeeded:
-            db.set_conversation_state(user_id, "setup_qr_password", expires_at=datetime.utcnow() + timedelta(minutes=5))
+            db.set_conversation_state(user_id, "setup_qr_password", expires_at=utc_now() + timedelta(minutes=5))
             await callback_query.message.reply(tr(language, "qr_2fa"))
         except Exception as exc:
             logger.warning("QR completion failed for user %s: %s", user_id, exc)
@@ -780,7 +784,7 @@ async def handle_ui_callback(callback_query: CallbackQuery):
     elif action.startswith("code:"):
         state = db.get_conversation_state(user_id)
         if (not state or state.state != "setup_phone_code" or
-                (state.expires_at and state.expires_at < datetime.utcnow())):
+                (state.expires_at and state.expires_at < utc_now())):
             await session_manager.cancel_pending(user_id)
             db.clear_conversation_state(user_id)
             await callback_query.message.reply(tr(language, "auth_cancelled"))
@@ -803,17 +807,17 @@ async def handle_ui_callback(callback_query: CallbackQuery):
                     username=account.username or "-",
                 ), reply_markup=main_keyboard(language, is_admin(user_id)))
             except SessionPasswordNeeded:
-                db.set_conversation_state(user_id, "setup_phone_password", expires_at=datetime.utcnow() + timedelta(minutes=5))
+                db.set_conversation_state(user_id, "setup_phone_password", expires_at=utc_now() + timedelta(minutes=5))
                 await callback_query.message.reply(tr(language, "ask_password"))
             except Exception as exc:
                 payload["code"] = ""
-                db.set_conversation_state(user_id, "setup_phone_code", _state_payload(payload), datetime.utcnow() + timedelta(minutes=10))
+                db.set_conversation_state(user_id, "setup_phone_code", _state_payload(payload), utc_now() + timedelta(minutes=10))
                 await callback_query.message.reply(tr(language, "invalid_setup", error=str(exc)[:120]), reply_markup=code_keyboard(language))
             return
         elif key.isdigit() and len(code) < 8:
             code += key
         payload["code"] = code
-        db.set_conversation_state(user_id, "setup_phone_code", _state_payload(payload), datetime.utcnow() + timedelta(minutes=10))
+        db.set_conversation_state(user_id, "setup_phone_code", _state_payload(payload), utc_now() + timedelta(minutes=10))
         masked = "•" * len(code) if code else "—"
         await render_panel(callback_query.message, tr(language, "code_sent", code=masked), code_keyboard(language))
     elif action == "auth_cancel":
@@ -848,13 +852,15 @@ async def handle_ui_callback(callback_query: CallbackQuery):
             await callback_query.message.reply(tr(language, "not_connected"))
             return
         state_map = {"single": "download_single", "story": "download_single", "bulk": "download_bulk", "range": "download_range", "set_forward": "set_forward"}
-        db.set_conversation_state(user_id, state_map[action], expires_at=datetime.utcnow() + timedelta(minutes=15))
+        db.set_conversation_state(user_id, state_map[action], expires_at=utc_now() + timedelta(minutes=15))
         prompts = {
             "single": tr(language, "ask_link"), "story": tr(language, "ask_link"), "bulk": tr(language, "ask_bulk"),
             "range": tr(language, "ask_range"),
             "set_forward": tr(language, "ask_forward"),
         }
-        await callback_query.message.reply(prompts[action])
+        await callback_query.message.reply(prompts[action], reply_markup=InlineKeyboardMarkup([[
+            InlineKeyboardButton(tr(language, "btn_back"), callback_data="ui:settings" if action == "set_forward" else "ui:download")
+        ]]))
     elif action == "clear_state":
         keyboard = InlineKeyboardMarkup([[
             InlineKeyboardButton(tr(language, "btn_confirm"), callback_data="ui:clear_state_yes"),
@@ -909,17 +915,32 @@ async def handle_ui_callback(callback_query: CallbackQuery):
             "browse_recent": "browse_recent", "browse_latest": "browse_latest",
             "browse_membership": "browse_membership", "test_url": "test_url",
         }[action]
-        db.set_conversation_state(user_id, state_name, expires_at=datetime.utcnow() + timedelta(minutes=15))
+        db.set_conversation_state(user_id, state_name, expires_at=utc_now() + timedelta(minutes=15))
         prompt = tr(language, "ask_test_url") if action == "test_url" else tr(language, "ask_browse")
-        await callback_query.message.reply(prompt)
+        await callback_query.message.reply(prompt, reply_markup=InlineKeyboardMarkup([[
+            InlineKeyboardButton(tr(language, "btn_back"), callback_data="ui:browse")
+        ]]))
     elif action == "show_forward":
         settings = db.get_user_settings(user_id)
         status = (f"{settings.forward_chat_title or settings.forward_chat_id} (`{settings.forward_chat_id}`)"
                   if settings and settings.forward_chat_id else tr(language, "forward_not_set"))
         await callback_query.message.reply(tr(language, "settings_forward", status=status), reply_markup=settings_keyboard(language))
     elif action == "clear_forward":
-        db.update_user_settings(user_id, forward_chat_id=None, forward_chat_title=None)
-        await callback_query.message.reply(tr(language, "forward_cleared"), reply_markup=settings_keyboard(language))
+        settings = db.get_user_settings(user_id)
+        if not settings.forward_chat_id:
+            await callback_query.message.reply(tr(language, "forward_not_set"), reply_markup=settings_keyboard(language))
+            return
+        await render_panel(callback_query.message, tr(language, "confirm_clear_forward",
+                           destination=settings.forward_chat_title or settings.forward_chat_id), InlineKeyboardMarkup([[
+            InlineKeyboardButton(tr(language, "btn_confirm"), callback_data=f"ui:unset:{settings.forward_chat_id}"),
+            InlineKeyboardButton(tr(language, "btn_no"), callback_data="ui:settings"),
+        ]]))
+    elif action.startswith("unset:"):
+        cleared = db.clear_forward_if_current(user_id, action.split(":", 1)[1])
+        if cleared and user_id in user_downloaders:
+            user_downloaders[user_id]._forward_chat_cache.clear()
+        await render_panel(callback_query.message, tr(language, "forward_cleared" if cleared else "forward_changed"),
+                           settings_keyboard(language))
     elif action == "test_forward":
         settings = db.get_user_settings(user_id)
         if not settings or not settings.forward_chat_id:
@@ -949,9 +970,8 @@ async def handle_ui_callback(callback_query: CallbackQuery):
     elif action == "admin_logs":
         if not is_admin(user_id):
             return
-        log_files = sorted([f for f in os.listdir(Config.LOG_DIR) if f.endswith(".log")], reverse=True)
-        if log_files:
-            await callback_query.message.reply_document(os.path.join(Config.LOG_DIR, log_files[0]))
+        if os.path.isfile(log_filename):
+            await callback_query.message.reply_document(log_filename)
     elif action == "admin_delivery":
         if not is_admin(user_id):
             return
@@ -962,7 +982,7 @@ async def handle_ui_callback(callback_query: CallbackQuery):
     elif action == "admin_cleanup":
         if not is_admin(user_id):
             return
-        files_removed, bytes_freed = cleanup_old_downloads(
+        files_removed, bytes_freed = await asyncio.to_thread(cleanup_old_downloads,
             7, exclude_paths=db.get_pending_admin_file_paths()
         )
         await callback_query.message.reply(tr(
@@ -979,20 +999,20 @@ async def handle_conversation_input(_, message: Message):
     state = db.get_conversation_state(user_id)
     if not state:
         return
-    if state.expires_at and state.expires_at < datetime.utcnow():
-        await session_manager.cancel_pending(user_id)
-        db.clear_conversation_state(user_id)
-        return
     language = user_language(user_id)
     value = message.text.strip()
     try:
+        if state.expires_at and state.expires_at < utc_now():
+            await leave_prompt(user_id)
+            await message.reply(tr(language, "prompt_expired"), reply_markup=main_keyboard(language, is_admin(user_id)))
+            return
         if state.state == "setup_api_id":
             if not value.isdigit() or int(value) <= 0:
                 await message.reply(tr(language, "invalid_api_id"))
                 return
             db.set_conversation_state(
                 user_id, "setup_api_hash", _state_payload({"api_id": int(value)}),
-                datetime.utcnow() + timedelta(minutes=15),
+                utc_now() + timedelta(minutes=15),
             )
             await message.reply(tr(language, "ask_api_hash"))
         elif state.state == "setup_api_hash":
@@ -1006,7 +1026,7 @@ async def handle_conversation_input(_, message: Message):
                 pass
             db.set_conversation_state(
                 user_id, "setup_method", _state_payload(payload),
-                datetime.utcnow() + timedelta(minutes=15),
+                utc_now() + timedelta(minutes=15),
             )
             await bot.send_message(user_id, tr(language, "choose_login"), reply_markup=InlineKeyboardMarkup([[
                 InlineKeyboardButton(tr(language, "btn_qr"), callback_data="ui:setup_qr"),
@@ -1025,7 +1045,7 @@ async def handle_conversation_input(_, message: Message):
             )
             db.set_conversation_state(
                 user_id, "setup_phone_code", _state_payload({"code": ""}),
-                datetime.utcnow() + timedelta(minutes=10),
+                utc_now() + timedelta(minutes=10),
             )
             await bot.send_message(
                 user_id,
@@ -1086,10 +1106,10 @@ async def handle_conversation_input(_, message: Message):
             settings = db.get_user_settings(user_id)
             destination = settings.forward_chat_id if settings else None
             if state.state == "download_single":
-                track_task(instance.download_media(message, value, destination), user_id)
+                task = track_task(instance.download_media(message, value, destination), user_id)
             else:
-                track_task(instance.download_all_channel_media_optimized(message, value, destination), user_id)
-            await message.reply(tr(language, "queued"), reply_markup=main_keyboard(language, is_admin(user_id)))
+                task = track_task(instance.download_all_channel_media_optimized(message, value, destination), user_id)
+            await message.reply(tr(language, "queued" if task else "queue_limit"), reply_markup=main_keyboard(language, is_admin(user_id)))
         elif state.state == "set_forward":
             chat = await save_forward_destination(user_id, value)
             db.clear_conversation_state(user_id)
@@ -1121,8 +1141,8 @@ async def handle_conversation_input(_, message: Message):
                 for message_id in range(start_id, end_id + 1):
                     check_cancelled()
                     await instance.download_media(message, f"{prefix}/{message_id}", destination)
-            track_task(run_range(), user_id)
-            await message.reply(tr(language, "queued"), reply_markup=main_keyboard(language, is_admin(user_id)))
+            task = track_task(run_range(), user_id)
+            await message.reply(tr(language, "queued" if task else "queue_limit"), reply_markup=main_keyboard(language, is_admin(user_id)))
         elif state.state in {"browse_recent", "browse_latest", "browse_membership"}:
             account = await connected_account(user_id)
             if not account:
@@ -1172,6 +1192,10 @@ async def handle_conversation_input(_, message: Message):
                 error=result["error"] or "-",
             ), reply_markup=browse_keyboard(language))
     except Exception as exc:
+        if isinstance(exc, WrongAccount):
+            db.clear_conversation_state(user_id)
+            await message.reply(tr(language, "wrong_account"))
+            return
         logger.exception("Interactive flow failed for user %s", user_id)
         await message.reply(tr(language, "invalid_setup", error=str(exc)[:160]))
     finally:
@@ -1194,8 +1218,8 @@ async def route_legacy_commands_to_menu(_, message: Message):
     """Keep old links/bookmarks working without exposing a second, stale UI."""
     language = user_language(message.from_user.id)
     command = (message.command[0] if message.command else "").lower()
+    await leave_prompt(message.from_user.id)
     if command in {"stopdownload", "killall", "cancel"}:
-        db.clear_conversation_state(message.from_user.id)
         count = await cancel_user_tasks(message.from_user.id)
         await message.reply(f"{tr(language, 'cancelled')} ({count})")
     elif command in {"setforward", "setupforward"}:
@@ -1209,7 +1233,7 @@ async def route_legacy_commands_to_menu(_, message: Message):
                 logger.exception("Destination setup failed for user %s", message.from_user.id)
                 await message.reply(tr(language, "invalid_setup", error=str(exc)[:160]))
         else:
-            db.set_conversation_state(message.from_user.id, "set_forward", expires_at=datetime.utcnow() + timedelta(minutes=15))
+            db.set_conversation_state(message.from_user.id, "set_forward", expires_at=utc_now() + timedelta(minutes=15))
             await message.reply(tr(language, "ask_forward"))
     elif command in {"dl", "dls", "bdl", "bdls", "downloadall"}:
         await message.reply(tr(language, "download_title"), reply_markup=download_keyboard(language))
@@ -1234,12 +1258,13 @@ async def log_incoming_message(_, message: Message):
     sender_id = message.from_user.id if message.from_user else "unknown"
     # Never log message bodies: setup messages can contain API hashes or
     # session strings. Metadata is sufficient for dispatcher diagnostics.
-    logger.info(f"📩 Update received from user {sender_id} (message {message.id})")
+    logger.debug("Update received from user %s (message %s)", sender_id, message.id)
 
 @bot.on_message(filters.command(["start", "menu"]) & filters.private)
 async def start_command(_, message: Message):
     """Handle /start command"""
     logger.info(f"User {message.from_user.id} started the bot")
+    await leave_prompt(message.from_user.id)
     profile = db.get_user_profile(message.from_user.id)
     if not profile.onboarding_complete:
         await message.reply(tr(profile.language, "choose_language"), reply_markup=language_keyboard())
@@ -1250,6 +1275,7 @@ async def start_command(_, message: Message):
 @bot.on_message(filters.command("help") & filters.private)
 async def help_command(_, message: Message):
     """Handle /help command"""
+    await leave_prompt(message.from_user.id)
     language = user_language(message.from_user.id)
     await message.reply(
         tr(language, "help_title"),
@@ -1521,6 +1547,10 @@ async def handle_callback(bot: Client, callback_query: CallbackQuery):
     data = callback_query.data
     user_id = callback_query.from_user.id
 
+    target = callback_query.message
+    if not target or target.chat.id != user_id:
+        await callback_query.answer(tr(user_language(user_id), "private_panel"), show_alert=True)
+        return
     if data in {"cancel_all", "stopdownload", "cancel_jobs"}:
         await callback_query.answer()
         db.clear_conversation_state(user_id)
@@ -1530,6 +1560,9 @@ async def handle_callback(bot: Client, callback_query: CallbackQuery):
     if data.startswith("ui:"):
         try:
             await handle_ui_callback(callback_query)
+        except WrongAccount:
+            db.clear_conversation_state(user_id)
+            await callback_query.message.reply(tr(user_language(user_id), "wrong_account"))
         except Exception as exc:
             logger.exception("Interactive action failed for user %s", user_id)
             await callback_query.message.reply(tr(user_language(user_id), "invalid_setup", error=str(exc)[:160]))
@@ -1602,7 +1635,7 @@ async def download_story_command(_, message: Message):
 async def batch_download_command(_, message: Message):
     """Handle /bdl command"""
     language = user_language(message.from_user.id)
-    db.set_conversation_state(message.from_user.id, "download_range", expires_at=datetime.utcnow() + timedelta(minutes=15))
+    db.set_conversation_state(message.from_user.id, "download_range", expires_at=utc_now() + timedelta(minutes=15))
     await message.reply("Send two post links separated by a space:", reply_markup=download_keyboard(language))
     return
     await ensure_forward_chat_setup()
@@ -1777,7 +1810,7 @@ async def batch_story_download_command(_, message: Message):
 async def download_all_command(_, message: Message):
     """Download ALL media from a channel"""
     language = user_language(message.from_user.id)
-    db.set_conversation_state(message.from_user.id, "download_bulk", expires_at=datetime.utcnow() + timedelta(minutes=15))
+    db.set_conversation_state(message.from_user.id, "download_bulk", expires_at=utc_now() + timedelta(minutes=15))
     await message.reply(tr(language, "ask_bulk"), reply_markup=download_keyboard(language))
     return
     logger.info(f"User {message.from_user.id} requested download all: {message.text[:100]}...")
@@ -2282,9 +2315,9 @@ async def handle_any_message(_, message: Message):
             return
         settings = db.get_user_settings(user_id)
         destination = settings.forward_chat_id if settings else None
-        track_task(instance.download_media(message, value, destination), user_id)
+        task = track_task(instance.download_media(message, value, destination), user_id)
         await message.reply(
-            tr(language, "queued"),
+            tr(language, "queued" if task else "queue_limit"),
             reply_markup=main_keyboard(language, is_admin(user_id)),
         )
         return
@@ -2375,7 +2408,6 @@ if __name__ == "__main__":
         if pid_lock:
             try:
                 pid_lock.close()
-                os.unlink(PID_FILE)
             except OSError:
                 pass
         logger.info("Bot stopped")

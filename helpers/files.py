@@ -1,7 +1,7 @@
 # helpers/files.py
 import os
 import re
-import shutil
+import tempfile
 import math
 from pathlib import Path
 from datetime import datetime
@@ -13,25 +13,28 @@ logger = get_logger(__name__)
 
 def sanitize_filename(filename: str, fallback: str = "download.bin") -> str:
     """Make Telegram-provided filenames safe for the local filesystem."""
-    name = str(filename or "").replace("\\", "/").rsplit("/", 1)[-1]
-    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).strip(" .")
-    if not name or name in {".", ".."}:
-        name = fallback
+    def clean(value):
+        leaf = str(value or "").replace("\\", "/").rsplit("/", 1)[-1]
+        return re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", leaf).strip(" .")
+
+    name = clean(filename) or clean(fallback) or "download.bin"
+    if re.fullmatch(r"CON|PRN|AUX|NUL|(?:COM|LPT)[1-9¹²³]", name.split(".", 1)[0].rstrip(), re.I):
+        name = "_" + name
     stem, suffix = os.path.splitext(name)
-    if len(name) > 180:
-        name = f"{stem[:max(1, 180 - len(suffix))]}{suffix[:20]}"
+    if len(name.encode("utf-8")) > 180:
+        suffix = suffix.encode("utf-8")[:32].decode("utf-8", "ignore")
+        stem = stem.encode("utf-8")[:180 - len(suffix.encode("utf-8"))].decode("utf-8", "ignore")
+        name = (stem + suffix).rstrip(" .")
     return name
 
-def get_download_path(message_id: int, filename: str) -> str:
-    """Get download path for a file"""
+def get_download_path(message_id, filename: str) -> str:
+    """Reserve a private directory so repeated names never overwrite pending deliveries."""
     downloads_dir = Path(Config.DOWNLOAD_DIR)
-    downloads_dir.mkdir(exist_ok=True)
     
     date_dir = downloads_dir / datetime.now().strftime("%Y-%m-%d")
-    date_dir.mkdir(exist_ok=True)
+    date_dir.mkdir(parents=True, exist_ok=True)
     
-    message_dir = date_dir / str(message_id)
-    message_dir.mkdir(exist_ok=True)
+    message_dir = Path(tempfile.mkdtemp(prefix=f"{sanitize_filename(str(message_id))}-", dir=date_dir))
     
     return str(message_dir / sanitize_filename(filename))
 
@@ -99,22 +102,30 @@ def cleanup_old_downloads(days: int = 7, exclude_paths=None) -> tuple:
     }
     
     try:
-        for root, dirs, files in os.walk(downloads_dir):
+        for root, _, files in os.walk(downloads_dir, topdown=False):
+            folder = Path(root)
+            try:
+                prune = folder != downloads_dir and folder.lstat().st_mtime < cutoff
+            except FileNotFoundError:
+                continue
             for file in files:
                 file_path = Path(root) / file
                 if os.path.normcase(os.path.abspath(str(file_path))) in excluded:
                     continue
-                if file_path.stat().st_mtime < cutoff:
-                    bytes_freed += file_path.stat().st_size
-                    file_path.unlink()
-                    files_removed += 1
-        
-        for root, dirs, files in os.walk(downloads_dir, topdown=False):
-            for dir_name in dirs:
-                dir_path = Path(root) / dir_name
                 try:
-                    if not any(dir_path.iterdir()):
-                        dir_path.rmdir()
+                    metadata = file_path.lstat()
+                    if metadata.st_mtime < cutoff:
+                        file_path.unlink()
+                        bytes_freed += metadata.st_size
+                        files_removed += 1
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    logger.warning("Cannot clean up %s: %s", file_path, exc)
+        
+            if prune:
+                try:
+                    folder.rmdir()  # Atomic; fails harmlessly if a file remains.
                 except OSError:
                     pass
     except Exception as e:

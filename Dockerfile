@@ -6,7 +6,7 @@ RUN useradd --create-home --uid 10001 dloader
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 COPY . .
-RUN mkdir -p /app/database /app/downloads /app/logs && chown -R dloader:dloader /app
+RUN install -d -m 700 -o dloader -g dloader /app/database /app/downloads /app/logs
 USER dloader
 HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 CMD ["python", "scripts/healthcheck.py"]
 CMD ["python", "main.py"]

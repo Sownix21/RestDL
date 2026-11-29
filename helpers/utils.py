@@ -1,21 +1,20 @@
 # helpers/utils.py
 import os
 import asyncio
-from time import time
-from typing import Optional, Tuple, Any
+from time import time, monotonic
+from typing import Optional, Any
 from pyrogram.enums import ParseMode
 from pyrogram.errors import FloodWait
 from logger import get_logger
 from helpers.files import (
     check_file_size, get_readable_file_size, get_readable_time,
-    sanitize_filename,
+    sanitize_filename, get_download_path,
 )
 from i18n import tr
 from config import Config
 from helpers.cancellation import check_cancelled
 
 logger = get_logger(__name__)
-_PROGRESS_UPDATES = {}
 
 
 def truncate_telegram_text(value: str, limit: int) -> str:
@@ -32,77 +31,34 @@ def truncate_telegram_text(value: str, limit: int) -> str:
 
 # ============ PROGRESS FUNCTIONS ============
 
-async def progress_for_pyrogram(current: int, total: int, text: str, message: Any, start_time: float):
-    """
-    Enhanced progress function for downloads with visual progress bar.
-    
-    Args:
-        current: Current downloaded bytes
-        total: Total file size in bytes
-        text: Progress message text
-        message: Pyrogram message object to update
-        start_time: Download start time
-    """
+async def progress_for_pyrogram(current, total, text, message, start_time, language, state):
+    """Throttle edits before formatting, with state scoped to one transfer."""
     check_cancelled()
+    if total <= 0:
+        return
+    now = monotonic()
+    complete = current >= total
+    if state["done"] or now < state["blocked"] or (now < state["next"] and not complete):
+        return
+    state.update(next=now + 2, done=complete)
+    current = max(0, min(current, total))
+    elapsed = max(0, time() - start_time)
+    speed = current / elapsed if elapsed else 0
+    filled = current * 20 // total
+    progress = tr(language, "transfer_progress", size=get_readable_file_size(current),
+                  total=get_readable_file_size(total), speed=get_readable_file_size(speed),
+                  elapsed=get_readable_time(elapsed),
+                  remaining=get_readable_time((total - current) / speed) if speed else "—")
     try:
-        now = time()
-        diff = now - start_time
-        
-        if total > 0 and diff > 0:
-            percentage = min(100, (current * 100 / total))
-            speed = current / diff if diff > 0 else 0
-            
-            # Calculate remaining time
-            if speed > 0:
-                remaining = (total - current) / speed
-            else:
-                remaining = 0
-            
-            # Create progress bar
-            bar_length = 20
-            filled = int(bar_length * current / total)
-            bar = "█" * filled + "░" * (bar_length - filled)
-            
-            progress_text = (
-                f"{text}\n\n"
-                f"```{bar} {percentage:.1f}%```\n"
-                f"**📦 Size:** {get_readable_file_size(current)} / {get_readable_file_size(total)}\n"
-                f"**🚀 Speed:** {get_readable_file_size(speed)}/s\n"
-                f"**⏱️ Elapsed:** {get_readable_time(diff)}\n"
-                f"**⏱️ Remaining:** {get_readable_time(remaining)}"
-            )
-            
-            # Throttle per status message. The previous even-second check fired
-            # on every chunk callback for an entire second and caused edit floods.
-            progress_key = (getattr(getattr(message, "chat", None), "id", None),
-                            getattr(message, "id", id(message)))
-            last_update = _PROGRESS_UPDATES.get(progress_key, 0)
-            if now - last_update >= 2 or current >= total:
-                try:
-                    await message.edit(progress_text)
-                    _PROGRESS_UPDATES[progress_key] = now
-                    if current >= total:
-                        _PROGRESS_UPDATES.pop(progress_key, None)
-                except Exception as e:
-                    logger.debug(f"Failed to update progress: {e}")
-                
-    except Exception as e:
-        logger.debug(f"Progress update error: {e}")
+        await message.edit(f"{text}\n\n{'█' * filled}{'░' * (20 - filled)} {100 * current / total:.0f}%\n{progress}")
+    except FloodWait as exc:
+        state["blocked"] = monotonic() + exc.value
+    except Exception as exc:
+        logger.debug("Progress edit failed: %s", exc)
 
 
-def progressArgs(text: str, message: Any, start_time: float) -> Tuple[str, Any, float]:
-    """
-    Create progress arguments for download progress.
-    
-    Args:
-        text: Progress message text
-        message: Pyrogram message object
-        start_time: Download start time
-        
-    Returns:
-        Tuple of (text, message, start_time)
-    """
-    return text, message, start_time
+def progressArgs(text, message, start_time, language="en"):
+    return text, message, start_time, language, {"next": float("-inf"), "blocked": float("-inf"), "done": False}
 
 
 # ============ MEDIA GROUP PROCESSING ============
@@ -154,9 +110,6 @@ async def process_media_group(
         action = "Forwarding" if forward_only else "Downloading"
         await message.reply(tr(language, "album_starting", count=total_items))
         
-        # Create download directory
-        download_dir = os.path.join(Config.DOWNLOAD_DIR, f"{owner_namespace}_{message.id}")
-        os.makedirs(download_dir, exist_ok=True)
         
         success_count = 0
         failed_count = 0
@@ -202,7 +155,7 @@ async def process_media_group(
                     media_type = "document"
                 
                 file_name = sanitize_filename(file_name)
-                download_path = os.path.join(download_dir, file_name)
+                download_path = get_download_path(f"{owner_namespace}_{message.id}", file_name)
 
                 declared_size = get_file_size(msg)
                 allowed, reason = await check_file_size(declared_size or 0, max_file_size)

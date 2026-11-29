@@ -670,7 +670,8 @@ class Downloader:
                 file_name=download_path,
                 progress=progress_for_pyrogram,
                 progress_args=progressArgs(
-                    "📥 **Downloading...**", progress_message, start_time
+                    self._t(message, "download_starting"), progress_message, start_time,
+                    self.db.get_user_profile(message.from_user.id).language,
                 )
             )
             
@@ -967,7 +968,8 @@ class Downloader:
                 file_name=download_path,
                 progress=progress_for_pyrogram,
                 progress_args=progressArgs(
-                    self._t(message, "story_starting"), progress_message, start_time
+                    self._t(message, "story_starting"), progress_message, start_time,
+                    self.db.get_user_profile(message.from_user.id).language,
                 )
             )
             

@@ -6,11 +6,13 @@ A multi-user Telegram media downloader with isolated user sessions, English/Pers
 
 ## Security model
 
+Only connect **the same Telegram account that opened the bot chat**. DLoader verifies this on authorization and when restoring a session. Previously linked alternate accounts must open the bot from their own Telegram account. A bot session grants the operator access to the account, not just to files you request; do not connect to an operator you do not trust.
+
 - The single administrator is configured only on the Linux server with `ADMIN_USER_ID`; users cannot promote themselves in Telegram.
 - Each user supplies their own Telegram API credentials and authorizes through QR, interactive phone login, or optional session import. Credentials and generated sessions are encrypted at rest with Fernet.
 - Each user has an isolated client, task set, resume state, history, and forward destination.
 - User downloads go to that user's configured destination (or their private bot chat). 
-- Login codes must **never** be pasted into a Telegram chat. Telegram officially invalidates login codes sent to another chat. The in-bot phone flow collects each digit through callback buttons instead of a chat message; QR login is the recommended option.
+- Connecting grants the server access to your Telegram account. Do not share login codes, two-step passwords, or session strings with an untrusted bot or operator; a keypad is not a security boundary.
 - Treat a Pyrogram session string like a password. Disconnecting through the bot erases its encrypted server copy.
 - The bot's own Telegram session and peer cache persist under `DATA_DIR/bot_sessions`. These session files contain authentication secrets; protect and back up this directory with the database. Ordinary users' credentials remain encrypted in the application database.
 
@@ -30,7 +32,7 @@ For a cloned checkout:
 sudo bash install.sh
 ```
 
-The installer supports Debian/Ubuntu, creates a locked-down `dloader` system user, virtual environment, systemd service, persistent data directories, encrypted configuration, and `/usr/local/bin/dloader`.
+The installer supports Debian/Ubuntu and creates a dedicated `dloader` system user, virtual environment, systemd service, persistent data directories, root-only configuration, and `/usr/local/bin/dloader`. The configuration file is **not encrypted**; it contains the admin session and the key used for user credentials.
 It builds and compiles a staged release before stopping the current service, atomically swaps releases, verifies a live bot heartbeat, and restores the previous release automatically if startup fails. Downloads are stored under `/var/lib/dloader/downloads` and logs under `/var/log/dloader`, so application updates cannot overwrite them.
 When upgrading an installation made under the previous product name, the same command safely copies its configuration and persistent database into DLoader, starts and verifies DLoader, and only then disables the legacy service. The old directories are retained as a rollback backup.
 
@@ -57,6 +59,8 @@ sudo systemctl status dloader --no-pager
 
 Current installations also provide `sudo dloader repair` and a **Repair permissions** management-menu action.
 
+**Settings → Clear destination** requires confirmation. A confirmation for an old destination cannot remove a different destination you selected later.
+
 ## Manual development setup
 
 Use Python 3.12 (the CI-tested version). For local development, change `.env` paths to `DATA_DIR=database`, `DOWNLOAD_DIR=downloads`, `LOG_DIR=logs`, and `DATABASE_URL=sqlite:///database/downloads.db` before running; the example otherwise uses Linux production paths.
@@ -80,8 +84,8 @@ The authorized account's Telegram numeric ID must match the configured `ADMIN_US
 1. Press Start and choose English or Persian.
 2. Open **Account → Connect**.
 3. Obtain a personal API ID/hash from `my.telegram.org`.
-4. Choose **QR login** and scan it with an already-authorized Telegram device, or choose **Phone login** and enter the delivered code using the inline keypad. Do not type the code as a message.
-5. If 2FA is enabled, submit it at the dedicated prompt; that message is deleted immediately. Session-string import remains available as an optional advanced method.
+4. Review the sharing notice before authorizing: each download and its source are also sent to the configured administrator. Only approve a session you recognize.
+5. Deleting a sensitive message is best effort; it does not make a disclosed credential private again. To revoke the server’s access, terminate the session in Telegram’s **Settings → Devices**.
 6. Set a personal destination under Settings, use Browse to confirm access, then use the Download menu. No shell or Linux access is required for ordinary users.
 
 ## Interactive command map
@@ -106,6 +110,8 @@ python -m compileall -q .
 
 ## Operational notes
 
+The Linux **Configure** action keeps the existing database when its prompt is left blank. Credential settings are replaced together and existing concurrency and logging overrides are preserved. The cleanup action skips newly reserved download folders and runs outside the Telegram event loop.
+
 ### Forward destination stops working after inactivity
 
 `/setforward <channel ID or @username>` saves a destination directly; `/setforward` starts the interactive prompt. Both routes verify sending and flush the bot peer cache before confirming the database write. Database read/write failures are reported, rather than appearing as an empty destination or a successful save. The startup message about an unset server-wide `FORWARD_CHAT_ID` does not describe per-user destinations.
@@ -127,5 +133,6 @@ Run the test suite above and `bash -n install.sh && bash -n deploy/dloader-cli`.
 Run `sudo dloader health` from any directory to check the service heartbeat. Keep persistent volumes mounted in Docker so both settings and the bot peer cache survive replacement of the container.
 
 - Do not run multiple service instances against SQLite.
-- Back up both the database and `SESSION_ENCRYPTION_KEY`; encrypted sessions cannot be recovered without the key. The `dloader` backup menu saves both for SQLite installations.
+- `sudo dloader backup` snapshots an absolute-path SQLite database (including any WAL or rollback journal), the config, and the bot peer cache into a root-only directory under `/var/backups/dloader`. Only sets marked `COMPLETE` are finished. It briefly stops an active service and leaves a stopped service stopped. These backups contain secrets, survive uninstall, and **do not include downloaded files or pending mirror media**. Back those up separately if needed. Use `pg_dump` for PostgreSQL.
+- Changing administrator retires old undelivered copies addressed to the previous administrator. Historical copies are not redirected to the new account.
 - Use only accounts and content you are authorized to access, and comply with Telegram's API Terms of Service and applicable law.

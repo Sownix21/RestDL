@@ -4,6 +4,7 @@ import json
 import os
 import sys
 import time
+import psutil
 
 
 data_dir = os.getenv("DATA_DIR", "database")
@@ -13,8 +14,9 @@ try:
         heartbeat = json.load(handle)
     age = time.time() - os.path.getmtime(path)
     pid = int(heartbeat["pid"])
-    os.kill(pid, 0)
-    if age > int(os.getenv("HEALTH_MAX_AGE", "90")):
+    if pid <= 0 or not psutil.pid_exists(pid):
+        raise RuntimeError("heartbeat process is not running")
+    if age < -5 or age > int(os.getenv("HEALTH_MAX_AGE", "90")):
         raise RuntimeError(f"heartbeat is {age:.0f}s old")
     if not heartbeat.get("bot_connected"):
         raise RuntimeError("bot client is disconnected")

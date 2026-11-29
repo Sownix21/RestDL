@@ -17,6 +17,23 @@ except ModuleNotFoundError as exc:
 
 
 class MultiUserStorageTests(unittest.TestCase):
+    def test_stale_confirmation_cannot_clear_new_destination_or_another_users(self):
+        self.db.update_user_settings(101, forward_chat_id="-1001")
+        self.db.update_user_settings(102, forward_chat_id="-1001")
+        self.db.update_user_settings(101, forward_chat_id="-1002")
+        self.assertFalse(self.db.clear_forward_if_current(101, "-1001"))
+        self.assertEqual(self.db.get_user_settings(101).forward_chat_id, "-1002")
+        self.assertTrue(self.db.clear_forward_if_current(101, "-1002"))
+        self.assertIsNone(self.db.get_user_settings(101).forward_chat_id)
+        self.assertEqual(self.db.get_user_settings(102).forward_chat_id, "-1001")
+
+    def test_transfer_totals_exclude_failures_and_other_users(self):
+        for i, (uid, size, sent) in enumerate([(10, 15, True), (10, 100, False), (11, 80, True)]):
+            self.assertIsNotNone(self.db.add_download_record(user_id=uid, chat_id="source",
+                                 message_id=i + 1, file_size=size, success=sent))
+        self.assertEqual(self.db.get_stats(10), dict(total=2, successful=1, failed=1, total_size=15))
+        self.assertEqual(self.db.get_stats(12), dict(total=0, successful=0, failed=0, total_size=0))
+
     def test_settings_read_failure_does_not_return_an_empty_destination(self):
         with patch.object(self.db, "get_session", side_effect=RuntimeError("database unavailable")):
             with self.assertRaises(RuntimeError):

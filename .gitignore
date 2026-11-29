@@ -1,6 +1,9 @@
 .env
 *.session
-*.session-journal
+*.session-*
+config-*.env
+config.env
+backup-*/
 *.pid
 *.log
 logs.txt

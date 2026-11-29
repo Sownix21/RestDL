@@ -1,16 +1,20 @@
 # database.py
 import os
 import time
-from sqlalchemy import create_engine, Column, Integer, BigInteger, String, DateTime, Boolean, Float, Text, text, func, inspect, or_
-from sqlalchemy.ext.declarative import declarative_base
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy import create_engine, Column, Integer, BigInteger, String, DateTime, Boolean, Float, Text, text, func, inspect, or_, case
+from sqlalchemy.orm import declarative_base, sessionmaker
 from sqlalchemy.pool import NullPool
-from datetime import datetime
+from datetime import datetime, timezone
 from config import Config
 from logger import get_logger
 
 logger = get_logger(__name__)
 Base = declarative_base()
+
+
+def utc_now():
+    """Naive UTC for compatibility with existing SQLite and PostgreSQL columns."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
 
 class DownloadHistory(Base):
     __tablename__ = 'download_history'
@@ -22,7 +26,7 @@ class DownloadHistory(Base):
     file_name = Column(String)
     file_size = Column(Integer)
     media_type = Column(String)
-    download_time = Column(DateTime, default=datetime.utcnow)
+    download_time = Column(DateTime, default=utc_now)
     success = Column(Boolean, default=True)
     error_message = Column(Text)
     url = Column(String)
@@ -45,8 +49,8 @@ class UserProfile(Base):
     language = Column(String(2), nullable=False, default="en")
     onboarding_complete = Column(Boolean, nullable=False, default=False)
     is_active = Column(Boolean, nullable=False, default=True)
-    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
+    created_at = Column(DateTime, default=utc_now, nullable=False)
+    updated_at = Column(DateTime, default=utc_now, onupdate=utc_now, nullable=False)
 
 
 class TelegramCredential(Base):
@@ -60,8 +64,8 @@ class TelegramCredential(Base):
     telegram_username = Column(String, nullable=True)
     phone_hint = Column(String, nullable=True)
     status = Column(String, nullable=False, default="active")
-    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
+    created_at = Column(DateTime, default=utc_now, nullable=False)
+    updated_at = Column(DateTime, default=utc_now, onupdate=utc_now, nullable=False)
 
 
 class ConversationState(Base):
@@ -71,7 +75,7 @@ class ConversationState(Base):
     state = Column(String, nullable=False)
     payload = Column(Text, nullable=True)
     expires_at = Column(DateTime, nullable=True)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
+    updated_at = Column(DateTime, default=utc_now, onupdate=utc_now, nullable=False)
 
 
 class DownloadJob(Base):
@@ -85,8 +89,8 @@ class DownloadJob(Base):
     progress = Column(Integer, nullable=False, default=0)
     total = Column(Integer, nullable=False, default=0)
     error_message = Column(Text, nullable=True)
-    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
+    created_at = Column(DateTime, default=utc_now, nullable=False)
+    updated_at = Column(DateTime, default=utc_now, onupdate=utc_now, nullable=False)
 
 
 class AdminDelivery(Base):
@@ -102,8 +106,8 @@ class AdminDelivery(Base):
     attempts = Column(Integer, nullable=False, default=0)
     next_attempt_at = Column(DateTime, nullable=True, index=True)
     error_message = Column(Text, nullable=True)
-    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
+    created_at = Column(DateTime, default=utc_now, nullable=False)
+    updated_at = Column(DateTime, default=utc_now, onupdate=utc_now, nullable=False)
 
 
 class DownloadJobItem(Base):
@@ -112,7 +116,7 @@ class DownloadJobItem(Base):
     job_id = Column(String, primary_key=True)
     message_id = Column(Integer, primary_key=True)
     status = Column(String, nullable=False, default="complete")
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
+    updated_at = Column(DateTime, default=utc_now, onupdate=utc_now, nullable=False)
 
 
 class SchemaMetadata(Base):
@@ -185,13 +189,9 @@ class Database:
             session.close()
     
     def get_session(self):
-        session = self.Session()
-        try:
-            session.execute(text("SELECT 1"))
-            return session
-        except Exception:
-            session.close()
-            raise
+        # SQLAlchemy checks pooled connections at checkout. The first real
+        # query reports failures; a second SELECT 1 adds a trip per operation.
+        return self.Session()
     
     def add_download_record(self, **kwargs):
         session = None
@@ -237,6 +237,13 @@ class Database:
         finally:
             if session:
                 session.close()
+
+    def clear_forward_if_current(self, user_id, expected_id):
+        with self.Session.begin() as session:
+            return bool(session.query(UserSettings).filter_by(
+                user_id=user_id, forward_chat_id=expected_id
+            ).update({UserSettings.forward_chat_id: None, UserSettings.forward_chat_title: None},
+                     synchronize_session=False))
 
     def get_user_profile(self, user_id):
         session = self.get_session()
@@ -401,12 +408,14 @@ class Database:
                 return {'total': 0, 'successful': 0, 'failed': 0, 'total_size': 0}
             
             query = session.query(DownloadHistory)
-            if user_id:
+            if user_id is not None:
                 query = query.filter_by(user_id=user_id)
             
-            total = query.count()
-            successful = query.filter_by(success=True).count()
-            total_size = query.with_entities(func.coalesce(func.sum(DownloadHistory.file_size), 0)).scalar()
+            total, successful, total_size = query.with_entities(
+                func.count(DownloadHistory.id),
+                func.count(case((DownloadHistory.success.is_(True), 1))),
+                func.sum(case((DownloadHistory.success.is_(True), DownloadHistory.file_size), else_=0)),
+            ).one()
             
             return {
                 'total': total,
@@ -446,7 +455,7 @@ class Database:
             for key, value in kwargs.items():
                 if hasattr(job, key):
                     setattr(job, key, value)
-            job.updated_at = datetime.utcnow()
+            job.updated_at = utc_now()
             session.commit()
             return True
         finally:
@@ -472,7 +481,7 @@ class Database:
             rows = session.query(AdminDelivery).filter(
                 AdminDelivery.status == "pending",
                 or_(AdminDelivery.next_attempt_at.is_(None),
-                    AdminDelivery.next_attempt_at <= datetime.utcnow()),
+                    AdminDelivery.next_attempt_at <= utc_now()),
             ).order_by(
                 AdminDelivery.created_at.asc()
             ).limit(limit).all()
@@ -491,7 +500,7 @@ class Database:
             for key, value in kwargs.items():
                 if hasattr(row, key):
                     setattr(row, key, value)
-            row.updated_at = datetime.utcnow()
+            row.updated_at = utc_now()
             session.commit()
             return True
         finally:
@@ -539,7 +548,7 @@ class Database:
                 session.add(DownloadJobItem(job_id=job_id, message_id=int(message_id)))
             else:
                 row.status = "complete"
-                row.updated_at = datetime.utcnow()
+                row.updated_at = utc_now()
             session.commit()
         finally:
             session.close()
