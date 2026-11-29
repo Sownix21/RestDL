@@ -5,4 +5,4 @@ psutil>=7.2.2,<8
 sqlalchemy>=2.0.40,<2.1
 cryptography>=50.0.2,<51
 qrcode[pil]>=8.0,<9
-psycopg[binary]>=3.2,<4
+psycopg[binary]>=3.3.9,<4
