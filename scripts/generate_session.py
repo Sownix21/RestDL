@@ -10,6 +10,32 @@ from pyrogram import Client
 from pyrogram.errors import SessionPasswordNeeded
 
 
+_DELIVERY_LABELS = {
+    "APP": "in-app message in the verified Telegram service chat on an already signed-in device",
+    "SMS": "SMS to the account's phone number",
+    "EMAIL_CODE": "email to the account's login email address (also check spam)",
+    "CALL": "voice call",
+    "FLASH_CALL": "flash call",
+    "MISSED_CALL": "missed call",
+    "FRAGMENT_SMS": "Fragment SMS",
+}
+
+
+def report_code_delivery(sent_code):
+    """Show only non-secret routing metadata; stdout is the installer's session pipe."""
+    def label(method):
+        return _DELIVERY_LABELS.get(getattr(method, "name", None), "unrecognized delivery method")
+
+    print(f"Telegram selected: {label(sent_code.type)}.", file=sys.stderr)
+    if sent_code.next_type is None:
+        print("Telegram did not offer a fallback for this request.", file=sys.stderr)
+    else:
+        delay = sent_code.timeout
+        wait = f" after {delay} seconds" if isinstance(delay, int) and delay >= 0 else ""
+        print(f"Telegram offered: {label(sent_code.next_type)}{wait}. "
+              "No resend has been requested.", file=sys.stderr)
+
+
 def terminal_prompt(prompt: str, secret: bool = False) -> str:
     """Read from the controlling terminal even when install.sh is piped via curl."""
     if os.name != "nt" and os.path.exists("/dev/tty"):
@@ -35,6 +61,7 @@ async def authorize(api_id: int, api_hash: str):
     try:
         await client.connect()
         sent_code = await client.send_code(phone)
+        report_code_delivery(sent_code)
         user = None
         for _ in range(3):
             code = terminal_prompt("Telegram login code: ").replace("-", "").replace(" ", "")
