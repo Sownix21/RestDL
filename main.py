@@ -1136,12 +1136,7 @@ async def handle_conversation_input(_, message: Message):
             destination = settings.forward_chat_id if settings else None
             prefix = links[0].rsplit("/", 1)[0]
             db.clear_conversation_state(user_id)
-            async def run_range():
-                check_cancelled()
-                for message_id in range(start_id, end_id + 1):
-                    check_cancelled()
-                    await instance.download_media(message, f"{prefix}/{message_id}", destination)
-            task = track_task(run_range(), user_id)
+            task = track_task(instance.download_range(message, prefix, start_id, end_id, destination), user_id)
             await message.reply(tr(language, "queued" if task else "queue_limit"), reply_markup=main_keyboard(language, is_admin(user_id)))
         elif state.state in {"browse_recent", "browse_latest", "browse_membership"}:
             account = await connected_account(user_id)

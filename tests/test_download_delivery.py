@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 try:
     from config import Config
@@ -16,6 +16,28 @@ except ModuleNotFoundError as exc:
 
 
 class AlbumDeliveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_range_dispatches_each_album_once_even_at_boundaries(self):
+        instance = Downloader.__new__(Downloader)
+        instance.semaphore = asyncio.Semaphore(1)
+        instance.user = instance.user_me = object()
+        instance._wait_if_paused = AsyncMock()
+        instance.get_user_forward_chat = AsyncMock(return_value=None)
+        instance._ensure_size_allowed = AsyncMock(return_value=True)
+        instance._parse_input = AsyncMock(side_effect=lambda url: (-123, int(url.rsplit("/", 1)[1])))
+        # Range 11..16 starts inside A and ends inside B. Include a standalone
+        # post and a later member of A to catch a last-group-only implementation.
+        groups = {10: "A", 11: "A", 12: "A", 13: None, 14: "A", 15: "B", 16: "B", 17: "B"}
+        instance._get_message = AsyncMock(side_effect=lambda chat, mid: SimpleNamespace(
+            id=mid, media_group_id=groups[mid], photo=SimpleNamespace(file_size=3)))
+        instance._download_and_send = AsyncMock(return_value=True)
+        instance._handle_media_group = AsyncMock(side_effect=[False, True, True, True])
+        request = SimpleNamespace(from_user=SimpleNamespace(id=99))
+        with patch("helpers.downloader.resolve_chat", new=AsyncMock(return_value=SimpleNamespace(id=-123))):
+            for _ in range(2):
+                await instance.download_range(request, "https://t.me/source", 11, 16)
+        self.assertEqual([c.args[0].id for c in instance._handle_media_group.await_args_list], [11, 15, 11, 15])
+        self.assertEqual([c.args[0].id for c in instance._download_and_send.await_args_list], [13, 13])
+
     async def test_cancelled_download_does_not_retry_and_removes_partial_file(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "partial.bin"

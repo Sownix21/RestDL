@@ -540,8 +540,17 @@ class Downloader:
 
     # ============ MAIN DOWNLOAD METHODS ============
 
+    async def download_range(self, message, prefix, first_id, last_id, forward_chat_id=None):
+        # Each album member has its own message ID, but its handler sends the whole album.
+        # Keep outcomes local: overlapping jobs and deliberate retries are independent.
+        albums = {}
+        for message_id in range(first_id, last_id + 1):
+            check_cancelled()
+            await self.download_media(message, f"{prefix}/{message_id}", forward_chat_id,
+                                      _range_albums=albums)
+
     async def download_media(self, message, url_or_id, forward_chat_id=None,
-                             _semaphore_acquired=False, _retry=0):
+                             _semaphore_acquired=False, _retry=0, *, _range_albums=None):
         """Main download function with forward chat support."""
         slot = _existing_download_slot() if _semaphore_acquired else self.semaphore
         async with slot:
@@ -614,14 +623,22 @@ class Downloader:
                 if not chat_message:
                     await message.reply(self._t(message, "message_missing"))
                     return False
+                group_id = chat_message.media_group_id
+                if _range_albums is not None and group_id in _range_albums:
+                    return _range_albums[group_id]
                 if not await self._ensure_size_allowed(message, get_file_size(chat_message)):
                     return False
                 
                 if hasattr(chat_message, 'story') and chat_message.story:
                     return await self._handle_story(chat_message, message, effective_forward_chat_id)
                 
-                if chat_message.media_group_id:
-                    return await self._handle_media_group(chat_message, message, effective_forward_chat_id)
+                if group_id:
+                    result = await self._handle_media_group(chat_message, message, effective_forward_chat_id)
+                    if _range_albums is not None:
+                        # Even a partial failure may have sent some items. Do not replay
+                        # those items when another member appears later in this range.
+                        _range_albums[group_id] = result
+                    return result
                 
                 if not is_supported_media(chat_message):
                     return await self._handle_text_only(chat_message, message, effective_forward_chat_id)
@@ -639,7 +656,7 @@ class Downloader:
                     return False
                 return await self.download_media(
                     message, url_or_id, forward_chat_id,
-                    _semaphore_acquired=True, _retry=_retry + 1,
+                    _semaphore_acquired=True, _retry=_retry + 1, _range_albums=_range_albums,
                 )
                 
             except Exception as e:
